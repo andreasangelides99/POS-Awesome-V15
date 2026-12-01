@@ -150,12 +150,29 @@ export default {
 			this.czSignIn = false;
 			applyActor();
 			const next = afterSignIn();
+			window.cz_stale_shift = null;
+			window.cz_shift_block = null;
 			if (next.resume) {
 				const data = next.resume;
 				this.pos_profile = data.pos_profile;
 				this.pos_opening_shift = data.pos_opening_shift;
 				this.eventBus.emit("register_pos_profile", data);
 				this.eventBus.emit("set_company", data.company);
+				if (next.stale) {
+					// The same refusal the till makes online (usePosShift, cz_stale_since): no sale
+					// on yesterday's shift (Pay.vue, invoiceItemMethods), and the count opens now.
+					// The close goes offline; today's shift then opens as normal (1 Dec 2026).
+					const since = frappe.datetime.str_to_user(next.stale);
+					window.cz_stale_shift = since;
+					window.cz_shift_block = `This till is still on the shift from ${since}. Close that shift first, then open today's.`;
+					window.cz_shift_block_close = true;
+					this.eventBus.emit("show_message", {
+						title: `This till's shift from ${since} was never closed. Count the drawer and close it now, then open today's shift.`,
+						color: "error",
+					});
+					setTimeout(() => this.eventBus.emit("open_closing_dialog"), 1500);
+					return;
+				}
 				this.eventBus.emit("show_message", {
 					title: __("Signed in offline. Sales are kept on this till until the internet is back."),
 					color: "warning",

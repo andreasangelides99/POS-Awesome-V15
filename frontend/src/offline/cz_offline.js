@@ -389,6 +389,9 @@ export function profileBundle(name) {
 
 // What to do after an offline sign-in, given what the PC already holds.
 //   { resume: data }   this person's shift is open on this till: carry on
+//   { resume, stale }  ...but it opened on an EARLIER day (stale = that date, yyyy-mm-dd): close
+//                      it before selling. Online, ERP's cz_stale_since does this; offline nothing
+//                      did, and Sosha Till 1 sold all of 1 Dec 2026 on the 30 Nov shift.
 //   { blocked: text }  someone else's shift is open on this till
 //   { open: true }     no shift open: open one
 export function afterSignIn() {
@@ -404,7 +407,10 @@ export function afterSignIn() {
 	}
 	const shift = cur && cur.pos_opening_shift;
 	if (shift && shift.name && shift.status !== "Closed") {
-		if (shift.user === a.user) return { resume: cur };
+		if (shift.user === a.user) {
+			const day = String(shift.posting_date || shift.period_start_date || "").slice(0, 10);
+			return { resume: cur, stale: day && day < todayDate() ? day : null };
+		}
 		const who = (people()[shift.user] || {}).full_name || shift.user;
 		return {
 			blocked: __(
@@ -610,7 +616,9 @@ export function closeOffline(data) {
 	});
 	const closing_amounts = {};
 	(data.payment_reconciliation || []).forEach((r) => (closing_amounts[r.mode_of_payment] = parseFloat(r.closing_amount) || 0));
-	markUsedToday(data.pos_profile, data.user);
+	// Marked against the day the shift OPENED: closing yesterday's forgotten shift this morning
+	// must not count as today's shift, or today's could not then open offline (1 Dec 2026).
+	markUsedToday(data.pos_profile, data.user, data.period_start_date);
 	const queue = read(CLOSINGS, []);
 	queue.push({
 		client_id: "OFFC-" + crypto.randomUUID(),

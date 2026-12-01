@@ -300,6 +300,9 @@ export function usePosShift(openDialog) {
     function submit_closing_pos(data) {
         if (data && data.cz_offline) {
             closeOffline(data);
+            // The shift that was blocking sales is closed now (1 Dec 2026).
+            window.cz_stale_shift = null;
+            window.cz_shift_block = null;
             pos_opening_shift.value = null;
             pos_profile.value = null;
             clearOpeningStorage();
