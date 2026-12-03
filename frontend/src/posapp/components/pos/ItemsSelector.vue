@@ -476,6 +476,9 @@ export default {
 		loading: false,
 		items_group: ["ALL"],
 		items: [],
+		// Cake Zone: product codes this branch holds stock of (null = not known yet)
+		cz_in_stock: null,
+		cz_in_stock_timer: null,
 		search: "",
 		first_search: "",
 		search_backup: "",
@@ -1878,6 +1881,42 @@ export default {
                                this.$refs.debounce_search.focus();
                        }
                },
+		// Cake Zone: the in-stock list, kept per till so an offline start shows the last one
+		cz_in_stock_key() {
+			return "cz_in_stock:" + ((this.pos_profile && this.pos_profile.name) || "");
+		},
+		cz_load_saved_in_stock() {
+			try {
+				const saved = JSON.parse(localStorage.getItem(this.cz_in_stock_key()) || "null");
+				if (Array.isArray(saved)) {
+					this.cz_in_stock = new Set(saved);
+				}
+			} catch (e) {
+				// no saved list: everything shows until the first answer
+			}
+		},
+		async cz_refresh_in_stock() {
+			if (!this.pos_profile || !this.pos_profile.name || isOffline()) {
+				return;
+			}
+			try {
+				const r = await frappe.call({
+					method: "cakezone_erp.api.till_stock.in_stock_codes",
+					args: { pos_profile: this.pos_profile.name },
+					freeze: false,
+				});
+				if (r && Array.isArray(r.message)) {
+					this.cz_in_stock = new Set(r.message);
+					try {
+						localStorage.setItem(this.cz_in_stock_key(), JSON.stringify(r.message));
+					} catch (e) {
+						// storage full or blocked: the list in memory still works
+					}
+				}
+			} catch (e) {
+				// keep the last list; the next tick tries again
+			}
+		},
 		search_onchange: _.debounce(async function (newSearchTerm) {
 			const vm = this;
 
@@ -2812,6 +2851,15 @@ export default {
 				);
 			}
 
+			// Cake Zone (owner, 3 Dec 2026): a stock product shows only while this branch
+			// holds some of it, and comes back when stock arrives. Non-stock products (event
+			// cakes) always show. Until the list is known, everything shows rather than nothing.
+			if (this.cz_in_stock) {
+				filteredItems = filteredItems.filter(
+					(item) => !Number(item.is_stock_item) || this.cz_in_stock.has(item.item_code),
+				);
+			}
+
 			// Apply template/variant filter
 			if (this.pos_profile?.posa_hide_variants_items) {
 				filteredItems = filteredItems.filter((item) => !item.variant_of);
@@ -2912,10 +2960,18 @@ export default {
 		// Event listeners
 		this.eventBus.on("register_pos_profile", async (data) => {
 			this.pos_profile = data.pos_profile;
+			this.cz_load_saved_in_stock();
+			this.cz_refresh_in_stock();
+			if (!this.cz_in_stock_timer) {
+				this.cz_in_stock_timer = setInterval(() => this.cz_refresh_in_stock(), 60000);
+			}
 			this.get_items_groups();
 			await this.initializeItems();
 			this.items_view = this.pos_profile.posa_default_card_view ? "card" : "list";
 		});
+		// Cake Zone: a sale or a reconnect can change what the branch holds
+		this.eventBus.on("set_last_invoice", () => this.cz_refresh_in_stock());
+		this.eventBus.on("server-online", () => this.cz_refresh_in_stock());
 		this.eventBus.on("update_cur_items_details", () => {
 			this.update_cur_items_details();
 		});
@@ -3058,6 +3114,10 @@ export default {
 		// Clear interval when component is destroyed
 		if (this.refresh_interval) {
 			clearInterval(this.refresh_interval);
+		}
+		if (this.cz_in_stock_timer) {
+			clearInterval(this.cz_in_stock_timer);
+			this.cz_in_stock_timer = null;
 		}
 
 		if (this.itemDetailsRetryTimeout) {
