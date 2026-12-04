@@ -479,6 +479,8 @@ export default {
 		// Cake Zone: product codes this branch holds stock of (null = not known yet)
 		cz_in_stock: null,
 		cz_in_stock_timer: null,
+		cz_in_stock_refused: 0,
+		cz_in_stock_stopped: false,
 		search: "",
 		first_search: "",
 		search_backup: "",
@@ -1895,26 +1897,60 @@ export default {
 				// no saved list: everything shows until the first answer
 			}
 		},
-		async cz_refresh_in_stock() {
+		// Asked quietly, straight to ERP rather than frappe.call: frappe.call puts up a message box on a
+		// refusal, and a PC left on the till page after its login ended (Chris Hani, 3-4 Dec 2026) was
+		// asked every minute all night and refused 356 times. Now a refusal of the LOGIN (401/403)
+		// stops the minute timer at once, and any other refusal (400 = a stale CSRF token, as at Phola
+		// 4 Dec) after three in a row. The last list stays in use. A sale, a reconnect or a fresh till
+		// start asks again (`force`), so a till that is working never stays stopped.
+		async cz_refresh_in_stock(force = false) {
 			if (!this.pos_profile || !this.pos_profile.name || isOffline()) {
 				return;
 			}
+			if (force) {
+				this.cz_in_stock_refused = 0;
+				this.cz_in_stock_stopped = false;
+			} else if (this.cz_in_stock_stopped) {
+				return;
+			}
+			let res;
 			try {
-				const r = await frappe.call({
-					method: "cakezone_erp.api.till_stock.in_stock_codes",
-					args: { pos_profile: this.pos_profile.name },
-					freeze: false,
+				res = await fetch(`/api/method/cakezone_erp.api.till_stock.in_stock_codes?_=${Date.now()}`, {
+					method: "POST",
+					credentials: "same-origin",
+					headers: {
+						"Content-Type": "application/json",
+						Accept: "application/json",
+						"X-Frappe-CSRF-Token": frappe.csrf_token,
+					},
+					body: JSON.stringify({ pos_profile: this.pos_profile.name }),
 				});
-				if (r && Array.isArray(r.message)) {
-					this.cz_in_stock = new Set(r.message);
-					try {
-						localStorage.setItem(this.cz_in_stock_key(), JSON.stringify(r.message));
-					} catch (e) {
-						// storage full or blocked: the list in memory still works
+			} catch (e) {
+				return; // no line: keep the last list, the next tick tries again
+			}
+			if (!res.ok) {
+				if (res.status >= 400 && res.status < 500) {
+					this.cz_in_stock_refused = (this.cz_in_stock_refused || 0) + 1;
+					if (res.status === 401 || res.status === 403 || this.cz_in_stock_refused >= 3) {
+						this.cz_in_stock_stopped = true;
 					}
 				}
+				return;
+			}
+			this.cz_in_stock_refused = 0;
+			let body = {};
+			try {
+				body = await res.json();
 			} catch (e) {
-				// keep the last list; the next tick tries again
+				return;
+			}
+			if (Array.isArray(body.message)) {
+				this.cz_in_stock = new Set(body.message);
+				try {
+					localStorage.setItem(this.cz_in_stock_key(), JSON.stringify(body.message));
+				} catch (e) {
+					// storage full or blocked: the list in memory still works
+				}
 			}
 		},
 		search_onchange: _.debounce(async function (newSearchTerm) {
@@ -2961,7 +2997,7 @@ export default {
 		this.eventBus.on("register_pos_profile", async (data) => {
 			this.pos_profile = data.pos_profile;
 			this.cz_load_saved_in_stock();
-			this.cz_refresh_in_stock();
+			this.cz_refresh_in_stock(true);
 			if (!this.cz_in_stock_timer) {
 				this.cz_in_stock_timer = setInterval(() => this.cz_refresh_in_stock(), 60000);
 			}
@@ -2970,8 +3006,8 @@ export default {
 			this.items_view = this.pos_profile.posa_default_card_view ? "card" : "list";
 		});
 		// Cake Zone: a sale or a reconnect can change what the branch holds
-		this.eventBus.on("set_last_invoice", () => this.cz_refresh_in_stock());
-		this.eventBus.on("server-online", () => this.cz_refresh_in_stock());
+		this.eventBus.on("set_last_invoice", () => this.cz_refresh_in_stock(true));
+		this.eventBus.on("server-online", () => this.cz_refresh_in_stock(true));
 		this.eventBus.on("update_cur_items_details", () => {
 			this.update_cur_items_details();
 		});
