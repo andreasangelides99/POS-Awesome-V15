@@ -280,6 +280,50 @@ function newOfflineSaleId() {
 		Math.random().toString(36).slice(2, 12);
 }
 
+// Cake Zone, 5 Dec 2026 (owner: "build the solution for the offline stuck transactions").
+// A sale can reach ERP while the till never hears the answer, so its copy stays in this PC's
+// queue. Once anything touches ERP's copy (the shift close does, every evening) each resend
+// is refused as out of date - every minute, for days, with "SALE NOT COMPLETED ... NOT
+// recorded" on the screen, which is false (Sosha Till 2, 27 Nov-4 Dec; Sosha again 5 Dec).
+// So when ERP refuses a queued sale, ask whether it already holds it: "submitted" or
+// "cancelled" means drop the copy and say nothing; anything else, or no answer at all,
+// carries on exactly as before. The server notes a real refusal once for head office.
+const CZ_SALE_STATUS = "cakezone_erp.api.offline_till.sale_status";
+
+async function czSaleOnErp(inv, person, reason) {
+	const invoice = inv.invoice || {};
+	const args = {
+		name: invoice.name || "",
+		offline_id: invoice.custom_offline_id || "",
+		pos_profile: invoice.pos_profile || "",
+		reason: reason || "",
+		amount: invoice.paid_amount ?? invoice.grand_total ?? 0,
+	};
+	if (!args.name && !args.offline_id) return null;
+	try {
+		if (person) {
+			const body = await keyCall(person, CZ_SALE_STATUS, args);
+			return body?.message?.status || null;
+		}
+		// A plain fetch, not frappe.call: a refusal here must not put a second dialog up.
+		const res = await fetch(`/api/method/${CZ_SALE_STATUS}`, {
+			method: "POST",
+			credentials: "same-origin",
+			headers: {
+				"Content-Type": "application/json",
+				Accept: "application/json",
+				"X-Frappe-CSRF-Token": frappe.csrf_token,
+			},
+			body: JSON.stringify(args),
+		});
+		if (!res.ok) return null;
+		const body = await res.json();
+		return body?.message?.status || null;
+	} catch (e) {
+		return null;
+	}
+}
+
 // Cake Zone, 14 Nov 2026: ONE sync per PC, not per tab. invoiceSyncInProgress below only
 // stops a second sync in the same tab; every tab of the till shares the same saved queue,
 // so two tabs each sent all of it. The browser's lock is shared by every tab of the site.
@@ -336,6 +380,7 @@ async function syncOfflineInvoicesOnce() {
 		const rejected = [];
 		let synced = 0;
 		let drafted = 0;
+		let already = 0;
 
 		for (const inv of invoices) {
 			// Cake Zone: a sale on a shift opened offline waits until that shift is on the
@@ -378,6 +423,14 @@ async function syncOfflineInvoicesOnce() {
 					continue;
 				}
 				const reason = person ? error.message : describeSyncError(error);
+				const onErp = await czSaleOnErp(inv, person, reason);
+				if (onErp === "submitted" || onErp === "cancelled") {
+					console.warn(
+						`Queued sale ${inv.invoice?.name || inv.invoice?.custom_offline_id} is already ${onErp} on ERP; dropped from this till's queue`,
+					);
+					already += 1;
+					continue;
+				}
 				console.error("Failed to submit invoice, saving as draft", error);
 				let parkedAs = inv.invoice?.name || "";
 				try {
@@ -426,7 +479,7 @@ async function syncOfflineInvoicesOnce() {
 			closings = await syncOfflineClosings();
 		}
 		await syncOfflineVoids();
-		const totals = { pending: pendingLeft, synced, drafted, rejected, openings, closings };
+		const totals = { pending: pendingLeft, synced, drafted, rejected, openings, closings, already };
 		if (pendingLeft || drafted) {
 			// Persist totals only if there are invoices still pending or drafted
 			setLastSyncTotals(totals);
