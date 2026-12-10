@@ -428,6 +428,7 @@ import {
 	getLocalStock,
 	isOffline,
 	getStoredItemsCount,
+	getStoredItems,
 	patchStoredStockFlags,
 	initializeStockCache,
 	searchStoredItems,
@@ -1951,6 +1952,103 @@ export default {
 				} catch (e) {
 					// storage full or blocked: the list in memory still works
 				}
+				this.cz_pick_up_new_items(body.message).catch((e) =>
+					console.error("[ItemsSelector] new product pick-up failed", e),
+				);
+			}
+		},
+		// Cake Zone: a product created after the till page loaded never reached the till, because
+		// the till only looks for new products when the page loads. Premium Vanilla Cake 15cm,
+		// 10 Dec 2026: 15 branches held the cakes and no till could sell them until someone
+		// pressed F5. The in-stock list names every product the branch holds, so a code in it that
+		// the till has never stored is a new product: fetch the products changed since the last
+		// item sync, quietly (no overlay, no message box), store them, and show the new ones.
+		// Each code is tried once per page load, so a stocked product the till never sells costs
+		// one small request, not one a minute.
+		async cz_pick_up_new_items(codes) {
+			if (!Array.isArray(codes) || !codes.length) return;
+			if (this._czNewItemsBusy || this.loading || this.isBackgroundLoading || isOffline()) return;
+			const profile = this.pos_profile;
+			if (!profile || !profile.posa_local_storage || !this.storageAvailable || profile.pose_use_limit_search) {
+				return;
+			}
+			const lastSync = getItemsLastSync();
+			if (!lastSync) return; // the first load has not finished: it will bring everything
+			this._czNewItemsBusy = true;
+			try {
+				const stored = await getStoredItems();
+				if (!stored || !stored.length) return;
+				const known = new Set(stored.map((it) => it.item_code));
+				if (!this._czNewItemsTried) this._czNewItemsTried = new Set();
+				const unknown = codes.filter((c) => !known.has(c) && !this._czNewItemsTried.has(c));
+				if (!unknown.length) return;
+				unknown.forEach((c) => this._czNewItemsTried.add(c));
+				console.log("[ItemsSelector] in stock but never loaded, fetching new products", unknown);
+
+				const syncStart = new Date().toISOString();
+				const groups = (profile.item_groups || []).map((g) => g.item_group);
+				const limit = 100;
+				const rows = [];
+				let startAfter = null;
+				let complete = false;
+				for (let page = 0; page < 10; page++) {
+					const res = await fetch(`/api/method/posawesome.posawesome.api.items.get_items?_=${Date.now()}`, {
+						method: "POST",
+						credentials: "same-origin",
+						headers: {
+							"Content-Type": "application/json",
+							Accept: "application/json",
+							"X-Frappe-CSRF-Token": frappe.csrf_token,
+						},
+						body: JSON.stringify({
+							pos_profile: JSON.stringify(profile),
+							price_list: this.customer_price_list,
+							item_group: "",
+							search_value: "",
+							customer: this.customer,
+							modified_after: lastSync,
+							limit,
+							start_after: startAfter,
+							include_image: 1,
+							item_groups: groups,
+						}),
+					});
+					if (!res.ok) {
+						// refused or no line: let the codes be tried again on a later tick
+						unknown.forEach((c) => this._czNewItemsTried.delete(c));
+						return;
+					}
+					const got = ((await res.json()) || {}).message || [];
+					rows.push(...got);
+					if (got.length < limit) {
+						complete = true;
+						break;
+					}
+					startAfter = got[got.length - 1].item_name;
+				}
+				if (!rows.length) return;
+				await saveItemsBulk(rows);
+				if (complete) setItemsLastSync(syncStart);
+
+				const wanted = new Set(unknown);
+				const fresh = [];
+				rows.forEach((it) => {
+					if (!wanted.has(it.item_code)) return;
+					if (!this.items.find((i) => i.item_code === it.item_code)) {
+						this.items.push(it);
+						fresh.push(it);
+					}
+				});
+				if (fresh.length) {
+					this.eventBus.emit("set_all_items", this.items);
+					this.update_items_details(fresh);
+					console.log(
+						"[ItemsSelector] new products added",
+						fresh.map((it) => it.item_code),
+					);
+				}
+			} finally {
+				this._czNewItemsBusy = false;
 			}
 		},
 		search_onchange: _.debounce(async function (newSearchTerm) {
