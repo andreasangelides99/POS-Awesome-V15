@@ -278,7 +278,11 @@ def validate_shift(doc):
     if doc.posa_pos_opening_shift and doc.pos_profile and doc.is_pos:
         # check if shift is open
         shift = frappe.get_cached_doc("POS Opening Shift", doc.posa_pos_opening_shift)
-        if shift.status != "Open":
+        # Cake Zone, 11 Dec 2026: a sale from a till's OFFLINE queue is accepted on a closed shift
+        # (cakezone_erp api/tills.no_sale_on_a_closed_shift: the cake is gone and the money taken;
+        # the Branch Z counts it as sold after close). This check refused it first, so Lebo Till 2
+        # lost five 10 Dec sales (R715) that arrived a minute after the morning close.
+        if shift.status != "Open" and not getattr(frappe.local, "cz_offline_key", None):
             frappe.throw(_("POS Shift {0} is not open").format(shift.name))
         # check if shift is for the same profile
         if shift.pos_profile != doc.pos_profile:
